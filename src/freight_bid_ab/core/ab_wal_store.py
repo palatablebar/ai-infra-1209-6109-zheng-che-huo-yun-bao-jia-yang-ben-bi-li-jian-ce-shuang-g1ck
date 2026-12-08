@@ -152,7 +152,8 @@ class ABWalStore:
     def _open_connection(self, path: Path) -> sqlite3.Connection:
         conn = sqlite3.connect(str(path), timeout=5.0, isolation_level=None, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
+        # journal_mode=WAL 是数据库文件级持久属性，仅在初始化连接上设置一次；
+        # 新连接只需设置连接级的 synchronous/busy_timeout，避免高频建连开销。
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA busy_timeout=5000;")
         return conn
@@ -177,6 +178,7 @@ class ABWalStore:
             raise OSError(f"Database path points to a directory: {path}")
         conn = self._open_connection(path)
         try:
+            conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("BEGIN IMMEDIATE;")
             conn.execute(
                 """
@@ -231,6 +233,22 @@ class ABWalStore:
                     reason TEXT NOT NULL,
                     payload_json TEXT NOT NULL,
                     created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS layer_version_bindings (
+                    layer_id TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    previous_version INTEGER NOT NULL,
+                    state TEXT NOT NULL,
+                    routing_digest TEXT NOT NULL,
+                    change_kind TEXT NOT NULL,
+                    actor TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (layer_id, version)
                 )
                 """
             )
@@ -356,6 +374,84 @@ class ABWalStore:
             finally:
                 conn.close()
 
+    def get_routing_view(self) -> tuple[list[dict[str, Any]], str]:
+        """在单个只读事务内原子读取全部实验层行与当前 routing_digest。
+
+        并发切版时，调用方据此拿到的 ``(layers, digest)`` 一定来自同一个已提交
+        版本，避免 ``list_layers()`` 与 ``get_routing_digest()`` 两次读之间插入
+        状态迁移而导致裁决单摘要与实际生效版本错位。
+        """
+        with self._lock:
+            conn = self._open_connection(self.active_path)
+            try:
+                conn.execute("BEGIN;")
+                try:
+                    rows = conn.execute(
+                        "SELECT * FROM experiment_layers ORDER BY layer_id"
+                    ).fetchall()
+                    layers = [self._decode_layer_row(r) for r in rows]
+                    meta = conn.execute(
+                        "SELECT meta_value FROM routing_meta WHERE meta_key = 'routing_digest'"
+                    ).fetchone()
+                    if meta is not None:
+                        digest = str(meta["meta_value"])
+                    else:
+                        digest = compute_routing_digest(layers)
+                    conn.execute("COMMIT;")
+                    return layers, digest
+                except Exception:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK;")
+                    raise
+            finally:
+                conn.close()
+
+    def get_version_binding(self, layer_id: str, version: int) -> dict[str, Any] | None:
+        """返回某层指定版本提交时落账的状态与 routing_digest 绑定记录。"""
+        with self._lock:
+            conn = self._open_connection(self.active_path)
+            try:
+                row = conn.execute(
+                    """
+                    SELECT layer_id, version, previous_version, state, routing_digest,
+                           change_kind, actor, reason, created_at
+                    FROM layer_version_bindings
+                    WHERE layer_id = ? AND version = ?
+                    """,
+                    (layer_id, int(version)),
+                ).fetchone()
+                return dict(row) if row is not None else None
+            finally:
+                conn.close()
+
+    def list_version_bindings(self, layer_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        """列出版本绑定轨迹（可按层过滤），按版本倒序返回。"""
+        with self._lock:
+            conn = self._open_connection(self.active_path)
+            try:
+                if layer_id is None:
+                    rows = conn.execute(
+                        """
+                        SELECT layer_id, version, previous_version, state, routing_digest,
+                               change_kind, actor, reason, created_at
+                        FROM layer_version_bindings ORDER BY rowid DESC LIMIT ?
+                        """,
+                        (max(1, int(limit)),),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """
+                        SELECT layer_id, version, previous_version, state, routing_digest,
+                               change_kind, actor, reason, created_at
+                        FROM layer_version_bindings WHERE layer_id = ?
+                        ORDER BY version DESC LIMIT ?
+                        """,
+                        (layer_id, max(1, int(limit))),
+                    ).fetchall()
+                return [dict(row) for row in rows]
+            finally:
+                conn.close()
+
     def transition_layer_state(
         self,
         layer_id: str,
@@ -421,6 +517,32 @@ class ABWalStore:
                     raise StaleVersionError(layer_id, expected_version, current_version)
 
                 digest = self._refresh_digest_in_tx(conn)
+                conn.execute(
+                    """
+                    INSERT INTO layer_version_bindings (
+                        layer_id, version, previous_version, state, routing_digest,
+                        change_kind, actor, reason, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(layer_id, version) DO UPDATE SET
+                        state = excluded.state,
+                        routing_digest = excluded.routing_digest,
+                        change_kind = excluded.change_kind,
+                        actor = excluded.actor,
+                        reason = excluded.reason,
+                        created_at = excluded.created_at
+                    """,
+                    (
+                        layer_id,
+                        new_version,
+                        current_version,
+                        target_state,
+                        digest,
+                        "STATE_TRANSITION",
+                        actor,
+                        reason,
+                        now,
+                    ),
+                )
                 conn.execute("COMMIT;")
                 return {
                     "layer_id": layer_id,
@@ -460,6 +582,7 @@ class ABWalStore:
                     conn.execute("ROLLBACK;")
                     raise LayerNotFoundError(layer_id)
                 current_version = int(row["version"])
+                current_state = str(row["state"])
                 if current_version != expected_version:
                     conn.execute("ROLLBACK;")
                     raise StaleVersionError(layer_id, expected_version, current_version)
@@ -489,6 +612,31 @@ class ABWalStore:
                     conn.execute("ROLLBACK;")
                     raise StaleVersionError(layer_id, expected_version, current_version)
                 digest = self._refresh_digest_in_tx(conn)
+                conn.execute(
+                    """
+                    INSERT INTO layer_version_bindings (
+                        layer_id, version, previous_version, state, routing_digest,
+                        change_kind, actor, reason, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(layer_id, version) DO UPDATE SET
+                        routing_digest = excluded.routing_digest,
+                        change_kind = excluded.change_kind,
+                        actor = excluded.actor,
+                        reason = excluded.reason,
+                        created_at = excluded.created_at
+                    """,
+                    (
+                        layer_id,
+                        new_version,
+                        current_version,
+                        current_state,
+                        digest,
+                        "CONFIG_REBALANCE",
+                        actor,
+                        reason,
+                        now,
+                    ),
+                )
                 conn.execute("COMMIT;")
                 return {
                     "layer_id": layer_id,

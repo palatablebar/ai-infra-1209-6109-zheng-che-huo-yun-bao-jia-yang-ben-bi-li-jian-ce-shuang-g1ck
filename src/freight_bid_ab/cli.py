@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any
 
 from .breaker_state_ctl.contracts import RecoverCommand, TripCommand
-from .core.ab_wal_store import FreightABError, load_json_file
+from .core.ab_wal_store import FreightABError, atomic_write_json, load_json_file
 from .noshow_guardrail.contracts import ExposureOutcome, PrePeriodRecord, TemporalLeakageError
 from .ortho_layer_router.contracts import CyclicDependencyError, LayerTopology, RouteRequest
-from .server import FreightBidABApp, create_app
+from .server import FreightBidABApp, build_http_server, create_app
 
 
 def _repo_root() -> Path:
@@ -213,6 +214,92 @@ def run_degraded_scenario() -> dict[str, Any]:
     }
 
 
+def _load_replay_input(input_path: str | Path) -> tuple[Any, list[dict[str, Any]], dict[str, Any] | None]:
+    """加载回放输入：支持 JSONL 流式生成器、裸列表 JSON 与含 quotes 的请求 JSON。"""
+    path = Path(input_path)
+    if not path.exists():
+        raise FreightABError(f"Replay input file not found: {path}", error_code="ERR_INVALID_PAYLOAD", status_code=400)
+    if path.suffix.lower() == ".jsonl":
+        def _jsonl_gen() -> Any:
+            with path.open("r", encoding="utf-8") as handle:
+                for line in handle:
+                    line = line.strip()
+                    if line:
+                        yield json.loads(line)
+        return _jsonl_gen(), [], None
+    payload = load_json_file(path)
+    if isinstance(payload, list):
+        return iter(payload), [], None
+    if not isinstance(payload, dict):
+        raise FreightABError("Replay input JSON root must be an object or a list", error_code="ERR_INVALID_PAYLOAD", status_code=400)
+    quotes = payload.get("quotes") or payload.get("records") or []
+    pre_history = payload.get("pre_history") or []
+    inline_policy = payload.get("replay_policy") or payload.get("replay") or payload.get("policy")
+    return iter(quotes), list(pre_history), (inline_policy if isinstance(inline_policy, dict) else None)
+
+
+def _parse_shift(shift: str | None) -> int | float | None:
+    if shift is None:
+        return None
+    text = str(shift).strip()
+    try:
+        if text.lstrip("-").isdigit():
+            return int(text)
+        return float(text)
+    except ValueError as exc:
+        raise FreightABError(f"Invalid --shift value: {shift!r}", error_code="ERR_INVALID_PAYLOAD", status_code=400) from exc
+
+
+def _shifted_record_stream(records: Any, shift_value: int | float) -> Any:
+    score_keys = ("payout_score", "score", "claim_score", "historical_score", "history_score")
+
+    def _gen() -> Any:
+        for record in records:
+            if isinstance(record, dict):
+                for key in score_keys:
+                    value = record.get(key)
+                    if isinstance(value, (int, float)) and not isinstance(value, bool):
+                        record[key] = value + shift_value
+            yield record
+
+    return _gen()
+
+
+def _shift_pre_history(pre_history: list[dict[str, Any]], shift_value: int | float) -> list[dict[str, Any]]:
+    shifted: list[dict[str, Any]] = []
+    score_keys = ("payout_score", "score", "claim_score", "historical_score", "pre_noshow_rate")
+    for record in pre_history:
+        if isinstance(record, dict):
+            record = dict(record)
+            for key in score_keys:
+                value = record.get(key)
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    record[key] = value + shift_value
+        shifted.append(record)
+    return shifted
+
+
+def _build_replay_policy(args: argparse.Namespace) -> Any:
+    from .guardrail_replay.contracts import ReplayTimingPolicy
+
+    base: dict[str, Any] = {}
+    config_path = _repo_root() / "configs" / "ab_guardrail_policy.json"
+    if config_path.is_file():
+        base = (load_json_file(config_path) or {}).get("replay", {}) or {}
+    if getattr(args, "policy", None):
+        policy_path = Path(args.policy)
+        if not policy_path.is_absolute():
+            policy_path = Path.cwd() / policy_path
+        base.update(load_json_file(policy_path))
+    if getattr(args, "window_size", None) is not None:
+        base["window_size"] = args.window_size
+    if getattr(args, "consecutive_windows", None) is not None:
+        base["consecutive_breach_windows"] = args.consecutive_windows
+    if getattr(args, "remote_grace", None) is not None:
+        base["remote_grace_windows"] = args.remote_grace
+    return ReplayTimingPolicy.from_dict(base)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="freight-bid-ab",
@@ -251,12 +338,47 @@ def _build_parser() -> argparse.ArgumentParser:
     p_recover.add_argument("--actor", default="cli_operator")
     p_recover.add_argument("--db", default="./data/freight_bid_ab.sqlite3")
 
+    p_replay = sub.add_parser("replay", help="流式回放报价护栏（平移不变校准/精确比例/时序回切）")
+    p_replay.add_argument("--input", required=True, help="JSON（含 quotes/pre_history）或 JSONL 报价流水路径")
+    p_replay.add_argument("--output", default=None, help="可选：把回放报告原子写入该 JSON 路径")
+    p_replay.add_argument("--layer", default="layer_quote_pricing")
+    p_replay.add_argument("--experiment", default="exp_dynamic_surge_bid")
+    p_replay.add_argument("--start-ts", type=int, default=0)
+    p_replay.add_argument("--policy", default=None, help="可选回放时序策略 JSON 文件")
+    p_replay.add_argument("--window-size", type=int, default=None)
+    p_replay.add_argument("--consecutive-windows", type=int, default=None)
+    p_replay.add_argument("--remote-grace", type=int, default=None)
+    p_replay.add_argument("--shift", default=None, help="对历史/报价赔付分整体加性抬高（如 1000000000000）")
+    p_replay.add_argument("--auto-rollback", action="store_true", help="护栏判定回切时经并发协调器签发版本绑定凭证")
+    p_replay.add_argument("--actor", default="cli_replay")
+    p_replay.add_argument("--db", default="./data/freight_bid_ab.sqlite3")
+
+    p_bench = sub.add_parser("bench", help="十万条报价流式回放压测与额外峰值内存评估（预算 8MiB）")
+    p_bench.add_argument("--quotes", type=int, default=100_000)
+    p_bench.add_argument("--lanes", type=int, default=12)
+    p_bench.add_argument("--window-size", type=int, default=1000)
+    p_bench.add_argument("--budget-mib", type=float, default=8.0)
+
+    sub.add_parser(
+        "fault-replay",
+        aliases=["fuzz"],
+        help="对抗演练：分值平移不变/极端比例/8MiB 内存/偏远新线时序/并发凭证绑定",
+    ).add_argument("--db", default=None)
+
+    p_run = sub.add_parser("run", help="启动 HTTP 诊断与控制服务（等价于 python -m freight_bid_ab.server）")
+    p_run.add_argument("--host", default=os.environ.get("FREIGHT_AB_HOST", "0.0.0.0"))
+    p_run.add_argument("--port", type=int, default=int(os.environ.get("FREIGHT_AB_PORT", "8000")))
+    p_run.add_argument("--db", default=os.environ.get("FREIGHT_AB_DB_PATH", "./data/freight_bid_ab.sqlite3"))
+    p_run.add_argument("--policy", default=os.environ.get("FREIGHT_AB_POLICY_PATH"))
+
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    exit_code = 0
+    output: dict[str, Any] = {}
     try:
         if args.command == "demo":
             output = run_demo_scenario(db_path=args.db)
@@ -302,6 +424,90 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
             output = {"voucher": voucher.to_dict(), "invalidation": broadcast.to_dict()}
+        elif args.command == "replay":
+            from .guardrail_replay.service import GuardrailReplayService
+
+            records, pre_history, inline_policy = _load_replay_input(args.input)
+            policy = _build_replay_policy(args)
+            if inline_policy is not None:
+                from .guardrail_replay.contracts import ReplayTimingPolicy
+
+                policy = ReplayTimingPolicy.from_dict(inline_policy)
+            shift_value = _parse_shift(args.shift)
+            if shift_value is not None:
+                records = _shifted_record_stream(records, shift_value)
+                pre_history = _shift_pre_history(pre_history, shift_value)
+
+            if args.auto_rollback:
+                app = create_app(db_path=args.db)
+                report, credentials = app.replay.replay_and_rollback(
+                    app,
+                    records,
+                    layer_id=args.layer,
+                    pre_history=pre_history,
+                    experiment_id=args.experiment,
+                    experiment_start_ts=args.start_ts,
+                    policy_override=policy,
+                    actor=args.actor,
+                )
+                output = {
+                    "mode": "replay",
+                    "shift_applied": shift_value,
+                    "report": report.to_dict(),
+                    "credentials": [cred.to_dict() for cred in credentials],
+                }
+            else:
+                replay_svc = GuardrailReplayService(policy=policy)
+                report = replay_svc.replay(
+                    records,
+                    pre_history=pre_history,
+                    layer_id=args.layer,
+                    experiment_id=args.experiment,
+                    experiment_start_ts=args.start_ts,
+                    score_shift_applied=shift_value,
+                )
+                output = {"mode": "replay", "shift_applied": shift_value, "report": report.to_dict()}
+            if args.output:
+                written = atomic_write_json(args.output, output)
+                output["written_to"] = str(written)
+        elif args.command == "bench":
+            from .guardrail_replay.cli_scenarios import run_bench
+
+            output = run_bench(
+                n=args.quotes,
+                lanes=args.lanes,
+                window_size=args.window_size,
+                budget_bytes=int(args.budget_mib * 1024 * 1024),
+            )
+            exit_code = 0 if output["within_memory_budget"] else 1
+        elif args.command in ("fault-replay", "fuzz"):
+            from .guardrail_replay.cli_scenarios import run_fault_replay_suite
+
+            output = run_fault_replay_suite(db_path=args.db)
+            exit_code = 0 if output["ok"] else 1
+        elif args.command == "run":
+            app = create_app(db_path=args.db, policy_path=args.policy)
+            httpd = build_http_server(app, host=args.host, port=args.port)
+            print(
+                json.dumps(
+                    {
+                        "mode": "run",
+                        "host": args.host,
+                        "port": args.port,
+                        "storage_path": str(app.store.active_path),
+                        "routing_digest": app.store.get_routing_digest(),
+                    },
+                    ensure_ascii=False,
+                ),
+                flush=True,
+            )
+            try:
+                httpd.serve_forever()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                httpd.server_close()
+            return 0
         else:
             parser.error(f"Unknown command: {args.command}")
             return 2
@@ -310,7 +516,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     print(json.dumps(output, ensure_ascii=False, indent=2))
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":

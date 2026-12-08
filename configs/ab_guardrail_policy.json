@@ -22,6 +22,26 @@
       "severe_mismatch": 0.10
     }
   },
+  "replay": {
+    "window_size": 1000,
+    "min_window_exposures": 20,
+    "max_noshow_rate_delta": 0.015,
+    "max_noshow_rate_absolute": 0.085,
+    "min_deal_rate_delta": -0.02,
+    "z_threshold": 1.96,
+    "consecutive_breach_windows": 2,
+    "remote_lane_min_exposures": 60,
+    "remote_grace_windows": 1,
+    "remote_lane_prefixes": ["REMOTE", "NEW", "RX-", "R-", "偏远"],
+    "severe_absolute_multiplier": 2.0,
+    "severe_delta_multiplier": 3.0,
+    "cooldown_windows": 1,
+    "max_tracked_lanes": 4096,
+    "max_open_windows": 512,
+    "use_score_weighted_ratio": true,
+    "memory_budget_bytes": 8388608,
+    "cuped_enabled": true
+  },
   "breaker": {
     "auto_trip_on_noshow_spike": true,
     "auto_trip_on_srm_severe": true,

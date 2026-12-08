@@ -12,6 +12,8 @@
 - **放空爽约率与报价成交率护栏 (`noshow_guardrail`)**：计算放空爽约率、报价成交率及实验组对比增量；使用实验前历史协变量拟合 CUPED 纠偏系数防止未来信息泄露，采用 Welford 在线算法避免大偏移量方差抵消，并对零曝光/空正样本臂安全兜底。
 - **SRM 分流失配检测 (`srm_chi_detector`)**：执行皮尔逊卡方拟合优度检验，结合平移 LogSumExp/Softmax 对极端对数似然比计算数值稳定的后验失配风险概率。
 - **WAL 乐观锁熔断状态机与摘要失效广播 (`breaker_state_ctl`)**：基于 SQLite WAL `BEGIN IMMEDIATE` 与版本号 CAS 控制实验层的运行/熔断/恢复状态，每次状态迁移重新计算 `routing_digest` 并向路由器、槽位分配器与审计台账广播缓存失效。
+- **报价护栏流式回放与时序回切 (`guardrail_replay`)**：逐条消费十万条报价流（生成器/JSONL，绝不物化整表），以锚点中心化 CUPED 保证“历史赔付分整体抬高”时校准与回切结论不漂移；比例裁决统一走 `fractions` 整数交叉相乘，极端分值/边界阈值不漏判；按线路维护 `TRIAL → WATCH → ARMED → ROLLBACK` 迟滞状态机，偏远新线的孤立爽约只观察不回切，持续异常经连续窗口确认（远程线额外宽限）或严重爆发才由护栏在正确窗口签发回切；十万条回放 tracemalloc 额外峰值约 0.2–0.3 MiB（预算 8 MiB）。
+- **并发切版凭证绑定 (`guardrail_replay.credential`)**：原子路由视图 `get_routing_view()` 单次事务读取层行与摘要；每次版本迁移在同一事务写入 `layer_version_bindings`，`ConcurrentRollbackCoordinator` 按层串行化“读视图→CAS 切版→广播→凭证”，回切凭证的 `(new_version, to_state, routing_digest)` 可逐张校验与实际生效版本一致。
 - **路由裁决单与熔断回切台账 (`experiment_journal`)**：记录分流裁决单及爽约/SRM 熔断回切凭证，绑定生效时的 `routing_digest`，支持原子临时文件替换落盘。
 
 ## 目录结构
@@ -56,7 +58,45 @@ PYTHONPATH=src python3 -m freight_bid_ab.cli route-request --driver DRV-8841 --l
 
 # 启动 HTTP 服务（默认端口 8000）
 PYTHONPATH=src python3 -m freight_bid_ab.server --host 0.0.0.0 --port 8000
+
+# 十万条报价流式回放压测：评估额外峰值内存（预算 8 MiB）与吞吐
+PYTHONPATH=src python3 -m freight_bid_ab.cli bench --quotes 100000 --lanes 12
+
+# 五项对抗验收：分值平移不变 / 极端比例精确判定 / 8MiB 内存 / 偏远新线回切时序 / 并发凭证绑定
+PYTHONPATH=src python3 -m freight_bid_ab.cli fault-replay   # 别名 fuzz
+
+# 回放 JSON（含 quotes + 可选 pre_history/replay_policy）或 JSONL 流水；
+# --shift 整体抬高赔付分验证平移不变；--auto-rollback 经并发协调器签发版本绑定凭证
+PYTHONPATH=src python3 -m freight_bid_ab.cli replay --input replay.json \
+    --window-size 1000 --consecutive-windows 2 --shift 1000000000000 --auto-rollback
 ```
+
+### 报价护栏回放 Python API
+
+```python
+from freight_bid_ab.guardrail_replay import replay_quotes, ReplayTimingPolicy
+
+report = replay_quotes(
+    quote_stream(),                 # 任意可迭代 dict / ReplayQuote；十万条逐条流式消费
+    pre_history=history_records,    # 实验前 (赔付分, 结果) 配对，锚点中心化拟合 CUPED
+    policy=ReplayTimingPolicy(
+        window_size=1000,
+        consecutive_breach_windows=2,   # 连续 2 个异常窗口才回切
+        remote_grace_windows=1,         # 偏远新线额外宽限 1 个窗口
+        max_tracked_lanes=8192,         # 线路状态有界 LRU，内存恒定
+        memory_budget_bytes=8 * 1024 * 1024,
+    ),
+    layer_id="layer_quote_pricing",
+)
+report.should_rollback               # 护栏最终裁决
+report.first_rollback_window         # 护栏判定的回切窗口（而非首个异常点）
+[w.action for w in report.windows]   # CONTINUE/WATCH/ARMED/ROLLBACK 时间线
+```
+
+把回放裁决兑现为真实熔断时，使用 `GuardrailReplayService.replay_and_rollback(app, ...)`
+或 HTTP `POST /api/ab/guardrail/replay`（`auto_rollback: true`）；返回的
+`RollbackCredential` 带 `binding_ok`，并可用 `verify_voucher_binding(store, voucher)`
+逐张核对凭证与 `layer_version_bindings` 中实际提交的版本/摘要一致。
 
 ### Docker Compose 启动
 
@@ -72,8 +112,9 @@ curl -s http://127.0.0.1:18809/routes
 | --- | --- | --- |
 | `GET` | `/healthz` | 服务健康状态、当前 `routing_digest` 与存储模式 |
 | `GET` | `/routes` | 列出已注册 HTTP 路由与当前实验层版本摘要 |
-| `POST` | `/api/ab/route` | 执行干线司机/线路多正交层分流，返回裁决单 |
+| `POST` | `/api/ab/route` | 执行干线司机/线路多正交层分流，原子视图读取版本+摘要并返回裁决单 |
 | `POST` | `/api/ab/guardrail` | 评估爽约率护栏与 SRM 风险，返回是否建议熔断 |
+| `POST` | `/api/ab/guardrail/replay` | 十万条报价流式回放、时序回切裁决，可选自动签发版本绑定凭证 |
 | `POST` | `/api/breaker/trip` | 带乐观锁版本号触发实验层熔断并刷新 `routing_digest` |
 | `POST` | `/api/breaker/recover` | 带乐观锁版本号恢复已熔断实验层并广播失效 |
 | `GET` | `/api/ab/journal` | 查询近期分流裁决单与熔断回切凭证 |

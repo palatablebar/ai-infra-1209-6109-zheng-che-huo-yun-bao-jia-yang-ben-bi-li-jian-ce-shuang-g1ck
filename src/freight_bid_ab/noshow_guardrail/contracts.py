@@ -101,6 +101,8 @@ class CupedEstimate:
     valid_pre_count: int
     excluded_leaked_count: int
     variance_reduction_ratio: float
+    covariate_anchor: float = 0.0
+    pre_covariate_centered_mean: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -111,6 +113,8 @@ class CupedEstimate:
             "valid_pre_count": self.valid_pre_count,
             "excluded_leaked_count": self.excluded_leaked_count,
             "variance_reduction_ratio": round(self.variance_reduction_ratio, 6),
+            "covariate_anchor": self.covariate_anchor,
+            "pre_covariate_centered_mean": round(self.pre_covariate_centered_mean, 10),
         }
 
 

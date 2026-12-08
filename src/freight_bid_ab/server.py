@@ -18,6 +18,8 @@ from .lane_traffic_hasher.service import LaneTrafficHasherService
 from .mutex_slot_alloc.service import MutexSlotAllocatorService
 from .noshow_guardrail.contracts import GuardrailPolicy
 from .noshow_guardrail.service import NoshowGuardrailService
+from .guardrail_replay.contracts import ReplayTimingPolicy
+from .guardrail_replay.service import GuardrailReplayService
 from .ortho_layer_router.contracts import RouteRequest
 from .ortho_layer_router.service import OrthoLayerRouterService
 from .srm_chi_detector.contracts import SRMPolicy
@@ -45,6 +47,7 @@ class FreightBidABApp:
         {"method": "GET", "path": "/routes", "summary": "已注册接口清单与实验层版本状态"},
         {"method": "POST", "path": "/api/ab/route", "summary": "干线货运报价推荐多层正交分流"},
         {"method": "POST", "path": "/api/ab/guardrail", "summary": "爽约率护栏与 SRM 失配评估"},
+        {"method": "POST", "path": "/api/ab/guardrail/replay", "summary": "十万条报价流式回放、时序回切裁决与版本凭证绑定"},
         {"method": "POST", "path": "/api/breaker/trip", "summary": "乐观锁触发实验层熔断并刷新摘要"},
         {"method": "POST", "path": "/api/breaker/recover", "summary": "乐观锁恢复已熔断实验层"},
         {"method": "GET", "path": "/api/ab/journal", "summary": "查询路由裁决单与熔断回切凭证"},
@@ -72,6 +75,9 @@ class FreightBidABApp:
         self.router = OrthoLayerRouterService(hasher=self.hasher, allocator=self.allocator)
         self.guardrail = NoshowGuardrailService(
             policy=GuardrailPolicy.from_dict(self.policy_data.get("guardrail", {}))
+        )
+        self.replay = GuardrailReplayService(
+            policy=ReplayTimingPolicy.from_dict(self.policy_data.get("replay", {}))
         )
         self.srm = SRMChiDetectorService(
             policy=SRMPolicy.from_dict(self.policy_data.get("srm", {}))
@@ -106,6 +112,8 @@ class FreightBidABApp:
                 return self._handle_route(body)
             if verb == "POST" and path == "/api/ab/guardrail":
                 return self._handle_guardrail(body)
+            if verb == "POST" and path == "/api/ab/guardrail/replay":
+                return self._handle_guardrail_replay(body)
             if verb == "POST" and path == "/api/breaker/trip":
                 return self._handle_trip(body)
             if verb == "POST" and path == "/api/breaker/recover":
@@ -154,11 +162,64 @@ class FreightBidABApp:
             quote_amount=float(body["quote_amount"]),
             layer_ids=tuple(str(x) for x in body.get("layer_ids", [])),
         )
-        layers = self.store.list_layers()
-        digest = self.store.get_routing_digest()
+        # 单个事务内原子读取层拓扑与摘要，杜绝并发切版时裁决单摘要与
+        # 实际生效版本（state/version）来自两次不同读快照的错位。
+        layers, digest = self.store.get_routing_view()
         ticket = self.router.route(req, layers, digest)
         self.journal.record_decision(ticket)
         return 200, ticket.to_dict()
+
+    def _handle_guardrail_replay(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """流式报价护栏回放：平移不变校准、精确比例、时序回切与版本凭证绑定。"""
+        layer_id = str(body["layer_id"])
+        experiment_id = str(body.get("experiment_id", "exp_dynamic_surge_bid"))
+        quotes = body.get("quotes", body.get("records", []))
+        if not isinstance(quotes, list):
+            raise FreightABError(
+                "guardrail replay requires 'quotes' (or 'records') as a list",
+                error_code="ERR_INVALID_PAYLOAD",
+                status_code=400,
+            )
+        pre_history = body.get("pre_history", [])
+        policy_override = body.get("replay_policy") or body.get("replay") or body.get("policy")
+        experiment_start_ts = int(body.get("experiment_start_ts", 0))
+        auto_rollback = bool(body.get("auto_rollback", False))
+        actor = str(body.get("actor", "replay_monitor"))
+
+        if auto_rollback:
+            report, credentials = self.replay.replay_and_rollback(
+                self,
+                quotes,
+                layer_id=layer_id,
+                pre_history=pre_history,
+                experiment_id=experiment_id,
+                experiment_start_ts=experiment_start_ts,
+                policy_override=policy_override,
+                actor=actor,
+            )
+            return 200, {
+                "layer_id": layer_id,
+                "experiment_id": experiment_id,
+                "routing_digest": self.store.get_routing_digest(),
+                "report": report.to_dict(),
+                "credentials": [cred.to_dict() for cred in credentials],
+            }
+
+        report = self.replay.replay(
+            quotes,
+            pre_history=pre_history,
+            layer_id=layer_id,
+            experiment_id=experiment_id,
+            experiment_start_ts=experiment_start_ts,
+            policy_override=policy_override,
+            score_shift_applied=body.get("score_shift_applied"),
+        )
+        return 200, {
+            "layer_id": layer_id,
+            "experiment_id": experiment_id,
+            "routing_digest": self.store.get_routing_digest(),
+            "report": report.to_dict(),
+        }
 
     def _handle_guardrail(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         layer_id = str(body["layer_id"])

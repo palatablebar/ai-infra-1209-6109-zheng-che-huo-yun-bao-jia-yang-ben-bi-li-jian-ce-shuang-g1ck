@@ -64,11 +64,14 @@ class BreakerStateControlService:
 
     def get_status(self, layer_id: str) -> BreakerStatus:
         row = self.store.get_layer(layer_id)
-        return build_breaker_status(row, self.store.get_routing_digest())
+        _layers, digest = self.store.get_routing_view()
+        return build_breaker_status(row, digest)
 
     def list_statuses(self) -> list[BreakerStatus]:
-        digest = self.store.get_routing_digest()
-        return [build_breaker_status(row, digest) for row in self.store.list_layers()]
+        # 原子视图：所有层行与 routing_digest 来自同一个已提交版本，
+        # 并发切版时 /routes 展示的版本—摘要不会错位。
+        layers, digest = self.store.get_routing_view()
+        return [build_breaker_status(row, digest) for row in layers]
 
     def trip_layer(
         self,
