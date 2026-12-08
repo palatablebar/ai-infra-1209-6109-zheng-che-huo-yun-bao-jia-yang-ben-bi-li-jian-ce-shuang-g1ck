@@ -1,0 +1,22 @@
+services:
+  freight-bid-ab:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "18809:8000"
+    environment:
+      - FREIGHT_AB_DB_PATH=/app/data/freight_bid_ab.sqlite3
+      - FREIGHT_AB_POLICY_PATH=/app/configs/ab_guardrail_policy.json
+      - FREIGHT_AB_HOST=0.0.0.0
+      - FREIGHT_AB_PORT=8000
+    volumes:
+      - freight_bid_ab_data:/app/data
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  freight_bid_ab_data:

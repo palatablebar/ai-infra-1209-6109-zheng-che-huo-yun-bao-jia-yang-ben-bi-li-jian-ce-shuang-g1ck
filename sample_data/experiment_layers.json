@@ -1,0 +1,97 @@
+{
+  "bucket_space": 10000,
+  "layers": [
+    {
+      "layer_id": "layer_quote_pricing",
+      "domain_id": "dom_ftl_pricing",
+      "salt": "ftl_quote_pricing_2026_s1",
+      "baseline_variant": "baseline_v0",
+      "experiments": [
+        {
+          "experiment_id": "exp_baseline_pricing",
+          "variant": "baseline_v0",
+          "weight": 0.50,
+          "prerequisites": []
+        },
+        {
+          "experiment_id": "exp_dynamic_surge_bid",
+          "variant": "surge_bid_v2",
+          "weight": 0.30,
+          "prerequisites": []
+        },
+        {
+          "experiment_id": "exp_backhaul_discount",
+          "variant": "backhaul_disc_v1",
+          "weight": 0.20,
+          "prerequisites": []
+        }
+      ]
+    },
+    {
+      "layer_id": "layer_rank_dispatch",
+      "domain_id": "dom_ftl_ranking",
+      "salt": "ftl_rank_dispatch_2026_s2",
+      "baseline_variant": "rank_base_v0",
+      "experiments": [
+        {
+          "experiment_id": "exp_rank_control",
+          "variant": "rank_base_v0",
+          "weight": 0.40,
+          "prerequisites": []
+        },
+        {
+          "experiment_id": "exp_deadhead_penalize",
+          "variant": "deadhead_guard_v3",
+          "weight": 0.35,
+          "prerequisites": ["exp_dynamic_surge_bid"]
+        },
+        {
+          "experiment_id": "exp_eta_reliability",
+          "variant": "eta_rel_v1",
+          "weight": 0.25,
+          "prerequisites": []
+        }
+      ]
+    },
+    {
+      "layer_id": "layer_deposit_nudge",
+      "domain_id": "dom_ftl_assurance",
+      "salt": "ftl_deposit_nudge_2026_s3",
+      "baseline_variant": "deposit_base_v0",
+      "experiments": [
+        {
+          "experiment_id": "exp_deposit_control",
+          "variant": "deposit_base_v0",
+          "weight": 1.0,
+          "prerequisites": []
+        },
+        {
+          "experiment_id": "exp_deposit_soft_hold",
+          "variant": "soft_hold_v1",
+          "weight": 1.0,
+          "prerequisites": []
+        },
+        {
+          "experiment_id": "exp_deposit_credit_tier",
+          "variant": "credit_tier_v2",
+          "weight": 1.0,
+          "prerequisites": []
+        }
+      ]
+    }
+  ],
+  "cyclic_invalid_example": [
+    {
+      "experiment_id": "exp_surge_alpha",
+      "prerequisites": ["exp_rank_beta"]
+    },
+    {
+      "experiment_id": "exp_rank_beta",
+      "prerequisites": ["exp_deposit_gamma"]
+    },
+    {
+      "experiment_id": "exp_deposit_gamma",
+      "prerequisites": ["exp_surge_alpha"]
+    }
+  ]
+}

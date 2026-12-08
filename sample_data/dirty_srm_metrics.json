@@ -1,0 +1,28 @@
+{
+  "scenario": "severe_srm_and_empty_positive_dirty_batch",
+  "expected_ratios": {
+    "exp_baseline_pricing": 0.50,
+    "exp_dynamic_surge_bid": 0.30,
+    "exp_backhaul_discount": 0.20
+  },
+  "observed_counts_severe_srm": {
+    "exp_baseline_pricing": 6120,
+    "exp_dynamic_surge_bid": 1840,
+    "exp_backhaul_discount": 2040
+  },
+  "extreme_log_likelihoods": {
+    "balanced": -520.0,
+    "mild_drift": -498.5,
+    "severe_mismatch": 512.0
+  },
+  "zero_positive_treatment_arm": [
+    {"driver_id": "DRV-EMPTY-1", "exposed": 1, "accepted": 0, "noshow": 0, "quote_price": 100000.002, "pre_covariate": 0.03, "recorded_ts": 1765001200},
+    {"driver_id": "DRV-EMPTY-2", "exposed": 1, "accepted": 0, "noshow": 0, "quote_price": 100000.002, "pre_covariate": 0.03, "recorded_ts": 1765001500}
+  ],
+  "leaked_post_covariate_record": {
+    "driver_id": "DRV-LEAK-9",
+    "recorded_ts": 1765009999,
+    "pre_noshow_rate": 0.91,
+    "pre_outcome": 0.92
+  }
+}

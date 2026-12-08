@@ -1,0 +1,35 @@
+{
+  "layer_id": "layer_quote_pricing",
+  "experiment_id": "exp_dynamic_surge_bid",
+  "experiment_start_ts": 1765000000,
+  "sample_requests": [
+    {"request_id": "REQ-6109-001", "driver_id": "DRV-10294", "lane_id": "SH-CD", "quote_amount": 6850.0},
+    {"request_id": "REQ-6109-002", "driver_id": "DRV-20481", "lane_id": "GZ-WH", "quote_amount": 4920.0},
+    {"request_id": "REQ-6109-003", "driver_id": "DRV-33912", "lane_id": "BJ-XA", "quote_amount": 5380.0},
+    {"request_id": "REQ-6109-004", "driver_id": "DRV-45108", "lane_id": "SZ-NJ", "quote_amount": 6120.0},
+    {"request_id": "REQ-6109-005", "driver_id": "DRV-58273", "lane_id": "CD-CQ", "quote_amount": 1850.0},
+    {"request_id": "REQ-6109-006", "driver_id": "DRV-69014", "lane_id": "HZ-ZZ", "quote_amount": 4210.0}
+  ],
+  "pre_history": [
+    {"driver_id": "DRV-10294", "recorded_ts": 1764900100, "pre_noshow_rate": 0.032, "pre_outcome": 0.035},
+    {"driver_id": "DRV-20481", "recorded_ts": 1764903200, "pre_noshow_rate": 0.041, "pre_outcome": 0.044},
+    {"driver_id": "DRV-33912", "recorded_ts": 1764906500, "pre_noshow_rate": 0.025, "pre_outcome": 0.028},
+    {"driver_id": "DRV-45108", "recorded_ts": 1764910000, "pre_noshow_rate": 0.055, "pre_outcome": 0.058},
+    {"driver_id": "DRV-58273", "recorded_ts": 1764915400, "pre_noshow_rate": 0.018, "pre_outcome": 0.020},
+    {"driver_id": "DRV-69014", "recorded_ts": 1764920800, "pre_noshow_rate": 0.048, "pre_outcome": 0.051},
+    {"driver_id": "DRV-71820", "recorded_ts": 1764926000, "pre_noshow_rate": 0.037, "pre_outcome": 0.039},
+    {"driver_id": "DRV-82915", "recorded_ts": 1764931200, "pre_noshow_rate": 0.029, "pre_outcome": 0.031}
+  ],
+  "control_summary_seed": {
+    "exposures": 240,
+    "deals": 144,
+    "noshows": 8,
+    "base_quote_price": 100000.0
+  },
+  "treatment_spike_seed": {
+    "exposures": 240,
+    "deals": 152,
+    "noshows": 29,
+    "base_quote_price": 100000.0
+  }
+}

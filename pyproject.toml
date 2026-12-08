@@ -1,0 +1,14 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "freight-bid-ab"
+version = "0.1.0"
+description = "Orthogonal A/B experiment traffic router and no-show spike circuit breaker for full-truckload freight bidding recommendations."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+freight-bid-ab = "freight_bid_ab.cli:main"
